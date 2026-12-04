@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { supabase } from '../api/supabaseClient';
+import { logAppEvent } from '../api/auditLogger';
 import { motion } from 'framer-motion';
 import { Mail, Lock, Eye, EyeOff, LogIn, ArrowLeft } from 'lucide-react';
 
@@ -16,7 +17,7 @@ export default function Login() {
     setErrorMessage(null);
 
     try {
-      const { error } = await supabase.auth.signInWithPassword({
+      const { data, error } = await supabase.auth.signInWithPassword({
         email: email.trim(),
         password,
       });
@@ -29,6 +30,14 @@ export default function Login() {
         } else {
           setErrorMessage(error.message);
         }
+      } else if (data.user) {
+        await logAppEvent({
+          action: 'LOGIN',
+          entity: 'auth',
+          entityId: data.user.id,
+          entityLabel: data.user.email,
+          summary: `Login realizado no Painel Admin (${data.user.email})`,
+        });
       }
     } catch (err: any) {
       setErrorMessage('Ocorreu um erro ao tentar realizar o login. Tente novamente mais tarde.');

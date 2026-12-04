@@ -13,22 +13,27 @@ import {
   LogOut,
   BarChart3,
   Trash2,
-  UserPlus
+  UserPlus,
+  ScrollText
 } from 'lucide-react';
 import { format } from 'date-fns';
 
 // Custom APIs, Utilities & Components
 import { 
   fetchDashboardData, 
-  saveDashboardData, 
   resetDashboardData, 
   setSimulationEnabled, 
   getSimulationEnabled,
   adjustDailySales,
   addConsultantToDb,
-  deleteConsultantFromDb
+  deleteConsultantFromDb,
+  updateConsultantInDb,
+  upsertAnnouncementInDb,
+  deleteAnnouncementFromDb,
+  upsertCourseSaleInDb
 } from './api/mockData';
 import type { Consultant, DashboardData, Announcement } from './api/mockData';
+import { isAuditOwner, logAppEvent } from './api/auditLogger';
 import { supabase } from './api/supabaseClient';
 import type { Session } from '@supabase/supabase-js';
 import { cn, getCurrentMonthString, formatMonthLabel, getMonthOptions, formatCourseName } from './lib/utils';
@@ -37,6 +42,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { AnnouncementCarousel } from './components/ui/AnnouncementCarousel';
 import Login from './components/Login';
 import DashboardTotals from './components/DashboardTotals';
+import SystemLogs from './components/SystemLogs';
 
 
 // React Query Client
@@ -945,7 +951,7 @@ function getInitials(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
-function AdminContent() {
+function AdminContent({ session }: { session: Session }) {
   const [time, setTime] = useState(new Date());
   const queryClient = useQueryClient();
   const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthString());
@@ -1032,7 +1038,7 @@ function AdminContent() {
       }
       agent.sales = total;
       
-      saveDashboardData(newData);
+      updateConsultantInDb(agent);
       setLocalData(newData);
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     }
@@ -1060,7 +1066,7 @@ function AdminContent() {
       const currentMonthSales = Object.values(agent.dailySales?.[selectedMonth] || {}).reduce((a, b) => a + b, 0);
       const targetMonthSales = Math.max(0, currentMonthSales + delta);
       adjustDailySales(agent, targetMonthSales, selectedMonth);
-      saveDashboardData(newData);
+      updateConsultantInDb(agent);
       setLocalData(newData);
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     }
@@ -1079,7 +1085,7 @@ function AdminContent() {
 
     if (agent) {
       adjustDailySales(agent, sales, selectedMonth);
-      saveDashboardData(newData);
+      updateConsultantInDb(agent);
       setLocalData(newData);
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     }
@@ -1096,7 +1102,7 @@ function AdminContent() {
 
     if (agent) {
       agent.status = newStatus;
-      saveDashboardData(newData);
+      updateConsultantInDb(agent);
       setLocalData(newData);
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     }
@@ -1109,7 +1115,7 @@ function AdminContent() {
     const course = newData.courses?.find(c => c.id === id);
     if (course) {
       course.sales = Math.max(0, course.sales + delta);
-      saveDashboardData(newData);
+      upsertCourseSaleInDb(course, newData.courses);
       setLocalData(newData);
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     }
@@ -1124,7 +1130,7 @@ function AdminContent() {
     const course = newData.courses?.find(c => c.id === id);
     if (course) {
       course.sales = sales;
-      saveDashboardData(newData);
+      upsertCourseSaleInDb(course, newData.courses);
       setLocalData(newData);
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     }
@@ -1144,6 +1150,13 @@ function AdminContent() {
       if (error) {
         setAdminStatusMessage({ type: 'error', text: `Erro: ${error.message}` });
       } else {
+        await logAppEvent({
+          action: 'CREATE_ADMIN',
+          entity: 'auth',
+          entityLabel: newAdminEmail.trim(),
+          summary: `Novo administrador cadastrado: ${newAdminEmail.trim()}`,
+          newData: { email: newAdminEmail.trim() },
+        });
         setAdminStatusMessage({ 
           type: 'success', 
           text: `Sucesso! Administrador criado. Se as confirmações de e-mail estiverem ativas no seu painel Supabase, o usuário precisará confirmar o e-mail antes do primeiro login.` 
@@ -1163,12 +1176,25 @@ function AdminContent() {
   const handleToggleSimulation = (checked: boolean) => {
     setSimulationEnabled(checked);
     setSimulationEnabledState(checked);
+    logAppEvent({
+      action: 'TOGGLE_SIMULATION',
+      entity: 'system',
+      entityLabel: checked ? 'Ativa' : 'Inativa',
+      summary: `Simulação em tempo real ${checked ? 'ativada' : 'desativada'}`,
+      oldData: { simulationEnabled: !checked },
+      newData: { simulationEnabled: checked },
+    });
     queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
   };
 
-  const handleReset = () => {
+  const handleReset = async () => {
     if (window.confirm("Deseja realmente redefinir todos os dados para os valores padrão de simulação?")) {
-      resetDashboardData();
+      await logAppEvent({
+        action: 'RESET_DASHBOARD',
+        entity: 'system',
+        summary: 'Redefinição manual dos dados do painel executada pelo Admin',
+      });
+      await resetDashboardData();
       setSimulationEnabled(false);
       setSimulationEnabledState(false);
       queryClient.invalidateQueries({ queryKey: ['dashboardData'] }).then(() => {
@@ -1207,11 +1233,12 @@ function AdminContent() {
     if (!localData) return;
 
     const newData = JSON.parse(JSON.stringify(localData)) as DashboardData;
+    let targetAnnouncement: Announcement | null = null;
     
     if (editingAnnounce) {
       newData.announcements = newData.announcements.map(ann => {
         if (ann.id === editingAnnounce.id) {
-          return {
+          targetAnnouncement = {
             ...ann,
             title: announceTitle,
             description: announceDesc,
@@ -1219,6 +1246,7 @@ function AdminContent() {
             type: announceType,
             date: announceDate
           };
+          return targetAnnouncement;
         }
         return ann;
       });
@@ -1231,10 +1259,13 @@ function AdminContent() {
         type: announceType,
         date: announceDate
       };
+      targetAnnouncement = newAnnounce;
       newData.announcements = [newAnnounce, ...newData.announcements];
     }
 
-    saveDashboardData(newData);
+    if (targetAnnouncement) {
+      upsertAnnouncementInDb(targetAnnouncement);
+    }
     setLocalData(newData);
     queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
     setIsAnnounceModalOpen(false);
@@ -1247,7 +1278,7 @@ function AdminContent() {
     const newData = JSON.parse(JSON.stringify(localData)) as DashboardData;
     newData.announcements = newData.announcements.filter(ann => ann.id !== id);
 
-    saveDashboardData(newData);
+    deleteAnnouncementFromDb(id);
     setLocalData(newData);
     queryClient.invalidateQueries({ queryKey: ['dashboardData'] });
   };
@@ -1391,12 +1422,30 @@ function AdminContent() {
               </span>
             </div>
             <div className="h-4 w-[1px] bg-slate-200" />
+            {isAuditOwner(session.user.email) && (
+              <button
+                onClick={() => {
+                  window.location.hash = '#/logs';
+                }}
+                className="px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200/70 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center gap-2 transition cursor-pointer active:scale-95 shadow-2xs"
+                title="Visualizar logs completos do sistema"
+              >
+                <ScrollText className="h-4 w-4" />
+                Logs do Sistema
+              </button>
+            )}
             <button
-              onClick={() => {
+              onClick={async () => {
                 if (window.confirm("Deseja realmente sair?")) {
-                  supabase.auth.signOut().then(() => {
-                    window.location.reload();
+                  await logAppEvent({
+                    action: 'LOGOUT',
+                    entity: 'auth',
+                    entityId: session.user.id,
+                    entityLabel: session.user.email,
+                    summary: `Logout realizado (${session.user.email})`,
                   });
+                  await supabase.auth.signOut();
+                  window.location.reload();
                 }
               }}
               className="px-3.5 py-2 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200/60 rounded-xl font-bold text-xs uppercase tracking-wider flex items-center gap-2 transition cursor-pointer active:scale-95 shadow-2xs"
@@ -2457,12 +2506,13 @@ export default function App() {
   }, []);
 
   const isAdmin = hash === '#/admin';
+  const isLogs = hash === '#/logs';
   const isDashboard = hash === '#/dashboard';
 
   return (
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
-        {isAdmin ? (
+        {isAdmin || isLogs ? (
           authLoading ? (
             <div className="flex h-screen w-screen items-center justify-center bg-slate-950 text-white font-sans">
               <div className="flex flex-col items-center gap-4">
@@ -2471,7 +2521,11 @@ export default function App() {
               </div>
             </div>
           ) : session ? (
-            <AdminContent />
+            isLogs ? (
+              <SystemLogs session={session} />
+            ) : (
+              <AdminContent session={session} />
+            )
           ) : (
             <Login />
           )

@@ -324,10 +324,13 @@ export const fetchDashboardData = async (selectedMonth: string = getCurrentMonth
   }
 
   const dbConsultants = consultantsData || [];
-  
-  if (dbConsultants.length === 0) {
-    console.warn("No consultants found in Supabase. Auto-seeding default database in the background.");
-    resetDashboardData().catch(err => console.error("Error auto-seeding database:", err));
+
+  if (cError || dbConsultants.length === 0) {
+    if (cError) {
+      console.warn("Supabase read failed; falling back to local display data without modifying the database.");
+    } else {
+      console.warn("No consultants found in Supabase. Showing local default display data without modifying the database.");
+    }
     return loadDefaultDatabase();
   }
 
@@ -466,7 +469,7 @@ export const saveDashboardData = async (newData: DashboardData) => {
     console.error("Error upserting consultants to Supabase:", cError);
   }
 
-  // Delete deleted announcements and upsert the current ones
+  // Upsert announcements without wiping all rows first
   const dbAnnouncements = newData.announcements.map(a => ({
     id: a.id,
     title: a.title,
@@ -476,23 +479,13 @@ export const saveDashboardData = async (newData: DashboardData) => {
     author: a.author
   }));
 
-  // Delete all announcements first
-  const { error: delError } = await supabase
-    .from('announcements')
-    .delete()
-    .neq('id', 0);
-
-  if (delError) {
-    console.error("Error clearing old announcements from Supabase:", delError);
-  }
-
   if (dbAnnouncements.length > 0) {
     const { error: insError } = await supabase
       .from('announcements')
-      .insert(dbAnnouncements);
+      .upsert(dbAnnouncements);
 
     if (insError) {
-      console.error("Error inserting announcements into Supabase:", insError);
+      console.error("Error upserting announcements into Supabase:", insError);
     }
   }
 
@@ -516,6 +509,92 @@ export const saveDashboardData = async (newData: DashboardData) => {
       console.warn("Could not sync course_sales to Supabase (normal if table does not exist):", coError.message);
     }
   }
+};
+
+/**
+ * Atualiza apenas o consultor modificado para evitar gravacoes em massa e logs duplicados.
+ */
+export const updateConsultantInDb = async (consultant: Consultant): Promise<boolean> => {
+  const { error } = await supabase
+    .from('consultants')
+    .update({
+      sales: consultant.sales,
+      daily_sales: consultant.dailySales || {},
+      status: consultant.status,
+      value: consultant.value,
+      conversion_rate: consultant.conversionRate,
+      trend: consultant.trend,
+      last_sale_time: consultant.lastSaleTime || null
+    })
+    .eq('id', consultant.id);
+
+  if (error) {
+    console.error(`Error updating consultant ${consultant.id} in Supabase:`, error);
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Cria ou atualiza apenas o recado especifico no Supabase.
+ */
+export const upsertAnnouncementInDb = async (announcement: Announcement): Promise<boolean> => {
+  const { error } = await supabase
+    .from('announcements')
+    .upsert({
+      id: announcement.id,
+      title: announcement.title,
+      description: announcement.description,
+      date: announcement.date,
+      type: announcement.type,
+      author: announcement.author
+    });
+
+  if (error) {
+    console.error(`Error upserting announcement ${announcement.id} in Supabase:`, error);
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Exclui apenas o recado especifico no Supabase.
+ */
+export const deleteAnnouncementFromDb = async (id: number): Promise<boolean> => {
+  const { error } = await supabase
+    .from('announcements')
+    .delete()
+    .eq('id', id);
+
+  if (error) {
+    console.error(`Error deleting announcement ${id} from Supabase:`, error);
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Atualiza apenas o curso modificado no Supabase (e sincroniza o fallback local).
+ */
+export const upsertCourseSaleInDb = async (course: CourseSale, allCourses?: CourseSale[]): Promise<boolean> => {
+  if (allCourses && allCourses.length > 0) {
+    localStorage.setItem('local_courses_fallback', JSON.stringify(allCourses));
+  }
+
+  const { error } = await supabase
+    .from('course_sales')
+    .upsert({
+      id: course.id,
+      name: course.name,
+      type: course.type,
+      sales: course.sales
+    });
+
+  if (error) {
+    console.warn(`Could not sync course ${course.id} to Supabase:`, error.message);
+    return false;
+  }
+  return true;
 };
 
 export const addConsultantToDb = async (params: {
